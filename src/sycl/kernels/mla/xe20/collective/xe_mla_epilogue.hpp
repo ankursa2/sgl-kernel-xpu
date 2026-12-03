@@ -198,7 +198,12 @@ class XeMlaEpilogue {
     copy(copy_o, tOrO, tOgO);
   }
 
-  /// Invokes store(row, i) once for each valid query row owned by this thread.
+  /// Invokes store(row, i, valid) for each element i of this thread's first V
+  /// sub-tile; `valid` is set once per query row this thread owns (v == 0 and
+  /// row < num_rows). Every work-item makes the same calls, so store() may use
+  /// subgroup collectives (cute::broadcast is a group_broadcast) as long as it
+  /// only gates the memory write on `valid`. Calling a collective from inside a
+  /// per-lane branch is undefined and gives garbage on Xe3P.
   template <class RedFragA, class FragO, class CoordO, class CoordFull, class QVCoord, class StoreFn>
   CUTLASS_DEVICE void for_each_row(
       RedFragA const& rA,   // Reduced O accumulator: (q,v)
@@ -208,7 +213,7 @@ class XeMlaEpilogue {
       QVCoord blk_qv,       // WG tile indices: (Q,V)
       int thr_id,           // Work-item ID
       int num_rows,         // # valid query rows
-      StoreFn&& store) {    // store(int row, int i)
+      StoreFn&& store) {    // store(int row, int i, bool valid)
     using namespace cute;
 
     /* V is not split for MLA; guard against a future V-split double-writing. */
@@ -227,10 +232,8 @@ class XeMlaEpilogue {
 
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < int(rA_v0.size()); i++) {
-        if (int(get<1>(cArA(i))) != 0) continue;
         int row = int(get<0>(cArA(i)));
-        if (row >= num_rows) continue;
-        store(row, i);
+        store(row, i, int(get<1>(cArA(i))) == 0 && row < num_rows);
       }
     } else {
       /* rA is the SLM-reduced fragment, remapped by reduce_A(); tOgO carries that
@@ -243,10 +246,8 @@ class XeMlaEpilogue {
 
       CUTLASS_PRAGMA_UNROLL
       for (int j = 0; j < int(rA.size()); j++) {
-        if (int(get<1>(tOgO(j))) != 0) continue;
         int row = int(get<0>(tOgO(j)));
-        if (row >= num_rows) continue;
-        store(row, j);
+        store(row, j, int(get<1>(tOgO(j))) == 0 && row < num_rows);
       }
     }
   }
@@ -273,8 +274,9 @@ class XeMlaEpilogue {
       row_lse(i) = ElementA((d > 0.f) ? (float(rA_max(i)) + sycl::log2(d)) : -INFINITY);
     }
 
-    for_each_row(rA, tOrO, tOgO, cO, blk_qv, thr_id, int(size<0>(gLSE)), [&](int row, int i) {
-      gLSE(row) = static_cast<ElementLSE>(broadcast<0>(row_lse, rA, i));
+    for_each_row(rA, tOrO, tOgO, cO, blk_qv, thr_id, int(size<0>(gLSE)), [&](int row, int i, bool valid) {
+      auto lse = broadcast<0>(row_lse, rA, i);  // subgroup collective: all lanes
+      if (valid) gLSE(row) = static_cast<ElementLSE>(lse);
     });
   }
 
@@ -314,9 +316,13 @@ class XeMlaEpilogue {
     auto tOgO = thr_copy_o.partition_D(gO);
 
     // Step 2: Store the per-row softmax statistics for this split.
-    for_each_row(rA, tOrO, tOgO, cO, blk_qv, thr_id, int(size<0>(gExpSums)), [&](int row, int i) {
-      gExpSums(row) = static_cast<ElementAcc>(broadcast<0>(rA_sum, rA, i));
-      gMaxLogits(row) = static_cast<ElementAcc>(broadcast<0>(rA_max, rA, i));
+    for_each_row(rA, tOrO, tOgO, cO, blk_qv, thr_id, int(size<0>(gExpSums)), [&](int row, int i, bool valid) {
+      auto exp_sum = broadcast<0>(rA_sum, rA, i);  // subgroup collectives: all lanes
+      auto max_logit = broadcast<0>(rA_max, rA, i);
+      if (valid) {
+        gExpSums(row) = static_cast<ElementAcc>(exp_sum);
+        gMaxLogits(row) = static_cast<ElementAcc>(max_logit);
+      }
     });
 
     // Step 3: Write O_accum.
